@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+.gh_token
+__pycache__/
+*.pyc
+
+# Runtime skill copy (installed layout, not source layout)
+skills/shalou/
+
+*.egg-info/
+# [ACC-OPS-099 2026-10-05] 运行态渗漏防护（沙漏自足化对齐 P5）
+# 只属运行版 .codex\shalou，禁止入库（锚定仓库根，不影响 tests/ 夹具）
+/flip_state.json
+/flip_baseline.json
+/flip_events.jsonl
+/load_warnings.log
