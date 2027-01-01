@@ -1,6 +1,6 @@
 {
   "name": "shalou",
-  "version": "3.10.47+codex.20270101120000",
+  "version": "3.10.48+codex.20270101180000",
   "description": "Shalou · 流动的记忆 — 语义记忆引擎。零外部模型依赖，纯本地运行。",
   "author": {
     "name": "linsong-dev",
