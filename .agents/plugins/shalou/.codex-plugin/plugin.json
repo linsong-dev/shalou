@@ -1,6 +1,6 @@
 {
     "name": "shalou",
-    "version": "1.0.0+codex.20260710144759",
+    "version": "3.10.46+codex.20270101110000",
     "description": "Shalou · 流动的记忆 — 三层语义图记忆引擎。零外部模型依赖，n-gram 哈希向量化 + SQLite 持久化。替代 MemPalace，作为迭进（diegin）的长时记忆后端。",
     "author": {
         "name": "linsong-dev"
