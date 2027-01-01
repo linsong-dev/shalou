@@ -1,94 +1,123 @@
-﻿---
+﻿<!-- A1_DELIVER_PRE: current Shalou skill is UTF-8 BOM + CRLF. -->
+---
 name: shalou
-description: "Shalou · 流动的记忆 — 基于内存环境的语义记忆引擎。零外部模型依赖，纯本地运行。所有数据加载到内存(numpy)后检索，SQLite 仅用作持久化层。n-gram 哈希向量化 + 多空间管理，独立于任何框架。"
+description: "Shalou · 流动的记忆 — v1.3.5 本地语义记忆引擎。固定 11 空间、三层腔、显式读写范围与可恢复迁移，零外部模型依赖。"
 ---
 
-# Shalou · 流动的记忆 — 基于内存的语义记忆引擎
+# Shalou · 流动的记忆
 
-## 概述
-Shalou 是一个**基于内存环境**的语义记忆引擎。所有记忆加载到内存（numpy 数组）后检索，不涉及磁盘 IO。SQLite 仅作持久化层（启动时加载，关闭时保存），检索走内存。
+## 当前契约
 
-## 定位（v3.9.12）
+- 行为规范：迭进/沙漏 **v1.3.5 十章（律令九章 + 持行·律令章）**。
+- 插件/Python 包版本：`3.10.50`（当前缓存版本
+  `3.10.50+codex.20270102030000`）。
+- Python + numpy 本地运行，无外部模型、API Key 或网络依赖。
+- SQLite 负责持久化；活动记忆和向量索引按空间加载后在内存检索。
 
-- Shalou = 通用语义记忆底座，可适配任何智能体（迭进 / 其他框架 / 纯脚本）。
-- 独立安装：`pip install -e .`（仓库根含 `pyproject.toml`），或作为独立 Codex 插件安装。
-- 迭进接入：迭进运行时依赖本包（非自包含），两者版本前缀必须一致。
+## 固定 11 空间
 
-## 版本与迭进联动
+Shalou 使用 **11 空间、三层腔**：
 
-- 当前版本：`v3.9.12+`（2026-09-06，L1 沙漏流动模型人工受权实施）；Python 包版本见 `pyproject.toml`。
-- 迭进×Shalou 版本前缀联动：发布迭进前 checkpush 门禁校验两端插件 `plugin.json` 前缀一致（当前 `3.9.11`）。
-- 当前行为规范：迭进/沙漏 v1.3.4 十章（前九章认知原则 + 第十章持行·律令章审计与资源管理）；v1.3.5 仍是待开发资料，不替代当前运行基线。
+### 上腔（4）
 
-## 沙漏流动模型（L1 · 翻转/停驻/读写平衡）
+- `raw_chat`
+- `codex`
+- `case_prototype`
+- `anomaly_vault`
 
-迭进第十章持行章按"沙漏侧压系数"做资源降级；本引擎提供配套流动模型（`shalou.flip`）：
+### 下腔（6）
 
-- **五类翻转**：自然（写主导）/ 逆向（读主导｜规则沉积）/ 方向（自照镜方向偏离）/ 蓄势 / 主动（用户指令）。
-- **360° 停驻**：0° 正放 / 90° 侧放 / 180° 倒放 / 任意角度（`set_angle`）；状态只写入 `flip_state.json`，不动 `memory.db` 两表与既有空间。
-- **读写平衡**：`core.add_unit` / `retrieve` 内核打点；写>读→自然翻转、读>写→逆向翻转；沙量失衡/规则沉积/方向漂移触发。
-- **原子操作与冷却**：冻结→快照→方向标志→审计（`flip_events.jsonl`）；自动翻转冷却默认 120 分钟。
-- 健康接口：`health` 提供健康度与翻转监控（供持行章侧压系数输入）。
+- `rule`
+- `pattern`
+- `abstract`
+- `trade`
+- `goal`
+- `verification`
 
-## 存储空间（11 空间注册）
+### 第三腔（1）
 
-文档定义 11 个核心空间（rule / pattern / trade / abstract / goal / case_prototype / anomaly_vault / codex / raw_chat / state / verification）。引擎已在 `core.py` 注册全部常量与别名路由（`codex_adapter` 按 key 前缀归位 goal/anomaly_vault/verification）；空空间仅在首次写入时落库。
+- `engine_state`
 
-## 核心优特点
+`engine_state` 是机器状态文档，不进入语义向量检索；只通过专用状态 API
+读写。`state` 与 `raw_file` 仅作为 legacy 迁移兼容空间，不属于上述
+**11 空间**，也不是新的核心语义写入或读取目标。
 
-| 特点 | 说明 |
-|:-----|:------|
-| **基于内存** | 数据全部加载到 numpy 数组后检索，纯内存计算，~2ms/次 |
-| **独立运作** | 不绑定任何框架，单独 import 即可使用 |
-| **零外部依赖** | 纯 Python + numpy，无 GPU 无 API Key 无网络 |
-| **n-gram 哈希向量化** | 不调用 embedding 模型，SHA256 哈希直接生成向量（~0.01ms） |
-| **SQLite 仅做持久化** | WAL 模式，启动时加载、关闭时保存，检索不经过磁盘 |
-| **可纯内存运行** | `persist=False` 时完全无文件 IO，适合嵌入式场景 |
+## 显式读取范围
 
-## 架构
+`core.retrieve(...)` 不再默认搜索所有历史空间。调用方必须给出明确空间，
+或使用 `shalou.space_contract` 的内置用途档案：
 
-```
-┌──────────────────────────────────────────────────┐
-│                 Shalou (内存环境)                   │
-│                                                    │
-│  memory_units: List[MemoryUnit]  ← 在内存中        │
-│  index:       numpy.ndarray     ← 在内存中检索      │
-│  retrieve:    numpy dot product ← 纯内存计算        │
-│                                                    │
-└──────────────────────┬───────────────────────────┘
-                       │ 启动时加载 · 关闭时保存
-                       ▼
-               SQLite (WAL 模式)
-               仅做持久化层
-```
+| 用途 | 允许读取 |
+|:--|:--|
+| `pre_strategy` | `rule`、`pattern`、`trade`、`goal` |
+| `constancy` | `codex`、`goal` |
+| `verification` | 上腔 4 + 下腔 6 的认知空间 |
+| `direction` | `raw_chat` |
+| `attack7` | `rule`、`goal` |
+| `shousan` | `pattern`、`case_prototype`、`codex`、`verification`、`goal` |
+| `governor` | `rule`、`pattern`、`codex`、`goal` |
+| `self_mirror` | `codex`、`anomaly_vault`、`rule`、`pattern`、`goal` |
+| `seal` | 全部认知空间 |
+
+第三腔 `engine_state` 与 legacy 空间不能传给语义检索接口。
 
 ## 独立使用
 
 ```python
-# pip install numpy
 from shalou.core import Shalou
 
-# 内存模式（不写磁盘）
 core = Shalou(persist=False)
+core.add_unit(
+    text="发布前必须执行冻结制品校验",
+    source="release-guide",
+    space="codex",
+)
 
-# 持久化模式（SQLite 自动加载/保存）
-core = Shalou(persist=True)
-
-# 写入记忆 → 存入内存
-core.add_unit(text="深度学习训练需要 GPU", source="chat", space="codex")
-
-# 检索记忆 → 内存中 numpy 计算，不查 SQLite
-results = core.retrieve("GPU 训练", top_k=5)
-for unit, score in results:
-    print(f"  [{score:.2f}] {unit.text[:60]}")
+hits = core.retrieve(
+    "发布前校验",
+    top_k=5,
+    spaces=["codex"],
+)
+for unit, score in hits:
+    print(score, unit.text)
+core.close()
 ```
 
-## 与 diegin 配合（可选）
-
-作为迭进的长时记忆后端，决策记忆和规则检索走 Shalou 内存环境：
+持久化模式：
 
 ```python
-from shalou.diegin_integration import memory_archive, memory_search
-memory_archive("rule_001", "编码规则: UTF-8 无 BOM")
-results = memory_search("编码")  # 走内存检索
+core = Shalou(persist=True, storage_path="./memory")
+core.add_unit(text="示例记忆", source="guide", space="codex")
+core.save()
+core.close()
+```
+
+## 与迭进配合
+
+迭进通过用途档案读取所需空间，不再进行无边界的全库语义搜索：
+
+- 预策：读取执行所需的下腔知识；
+- 恒常门：读取任务、进度与目标；
+- 去伪存真/验证：读取允许的认知空间并保留独立裁决；
+- 攻七：把经独立验证的结果写入 `verification`，再写 `pattern`；
+- 守三：读取模式、案例、验证与目标以完成归因；
+- 自照镜：读取行为、异常与规则信息校准方向；
+- 收束：封存认知结果，第三腔只保存机器状态。
+
+## Legacy 迁移
+
+历史 `state` / `raw_file` 数据使用迁移工具处理：
+
+```bash
+python scripts/migrate_legacy_spaces.py --storage ./memory
+python scripts/migrate_legacy_spaces.py --storage ./memory --apply
+```
+
+默认是 dry-run。正式迁移会先在线备份，再把完整 legacy 数据写入冷存并
+替换为受控指针；过程幂等、可恢复，不把 legacy 数据重新放入语义检索。
+
+## 验证
+
+```bash
+python -m pytest tests/shalou -q
 ```
