@@ -37,7 +37,8 @@ Shalou 是**基于内存环境**的语义记忆引擎。所有数据加载到内
 - **零外部依赖**：纯 Python + numpy，不需要任何 API Key
 - **n-gram 哈希向量化**：不调用 embedding 模型，SHA256 哈希（~0.01ms）
 - **独立运作**：不绑定任何框架，单独 import 即可使用
-- **11 空间管理**：rule / pattern / trade / abstract / goal / case_prototype / anomaly_vault / codex / raw_chat / state / verification
+- **11 空间管理**：上腔 raw_chat / codex / case_prototype / anomaly_vault；下腔 rule / pattern / abstract / trade / goal / verification；第三腔 engine_state
+- `state`、`raw_file` 仅为旧库迁移兼容，不属于 11 空间，也不接受新的核心写入
 - **SQLite 持久化**：WAL 模式，启动加载、关闭保存，检索不经过磁盘
 - **可纯内存运行**：persist=False 完全无文件 IO
 

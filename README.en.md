@@ -35,7 +35,8 @@ Shalou is a **memory engine built on an in-memory environment**. All data is loa
 - **Zero external dependencies**: pure Python + numpy, no API keys
 - **n-gram hashed vectorization**: no embedding models; SHA256 hashing (~0.01ms)
 - **Framework-agnostic**: works standalone with a plain `import`
-- **11 spaces**: rule / pattern / trade / abstract / goal / case_prototype / anomaly_vault / codex / raw_chat / state / verification
+- **11 spaces**: upper chamber raw_chat / codex / case_prototype / anomaly_vault; lower chamber rule / pattern / abstract / trade / goal / verification; third chamber engine_state
+- `state` and `raw_file` are migration-only compatibility spaces, not part of the canonical eleven or valid new core-write targets
 - **SQLite persistence**: WAL mode, load on start / save on close; retrieval never touches disk
 - **Fully in-memory mode**: `persist=False` runs with zero file I/O
 
