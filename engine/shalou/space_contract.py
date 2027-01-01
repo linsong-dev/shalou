@@ -7,8 +7,8 @@ read or write targets for Diegin workflows.
 """
 from __future__ import annotations
 
-# A1_DELIVER_PRE: contract and human-readable docs are written and read back.
-# Development-runtime implementation is authoritative before source export.
+# A1_DELIVER_PRE: v1.3.5 contract and human-readable docs are read back.
+# A1_DELIVER_PRE: development-runtime implementation precedes source export.
 from typing import Iterable, Optional, Tuple
 
 

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> | <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> |
   <a href="https://github.com/linsong-dev/shalou/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/version-3.10.48-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/version-3.10.49-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-numpy%20only-brightgreen" alt="Deps">
 </p>
