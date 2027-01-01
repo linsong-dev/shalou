@@ -268,7 +268,7 @@ class Shalou:
     SPACE_GOAL = "goal"
     SPACE_ANOMALY_VAULT = "anomaly_vault"
     SPACE_VERIFICATION = "verification"
-    # [v1.3.1 S2-01] 运行时状态空间（Shalou §3.10 engine_state）：核心层单一状态文档，
+    # [v1.3.5 contract] 运行时状态空间（engine_state）：核心层单一状态文档，
     #   承接原 var/state 的 runtime/mode/pose/signals/governance/resource/pending/
     #   baseline/persistence/last_decision_summary/zombie_recovery 等字段。
     SPACE_ENGINE_STATE = "engine_state"
@@ -278,7 +278,7 @@ class Shalou:
     #   Bash 命令）；state 为运维 JSON 日志（strike/自命令），同属流水。
     #   口径：默认不遍历这两类；调用方显式传 spaces=[...] 时不受限（要什么给什么），
     #   亦可设 DGEN_RETRIEVE_INCLUDE_NOISE=1 强制放开（留人工核查通道，不做"改不了"的死规则）。
-    #   [v1.3.1 S2-01] engine_state 为机器运行时状态文档（同族「机器流水」），默认检索不遍历。
+    #   engine_state 为机器运行时状态文档（同族「机器流水」），默认检索不遍历。
     NOISE_SPACES = (SPACE_STATE, SPACE_RAW_CHAT, SPACE_ENGINE_STATE)
     STRENGTH_MAX = 1.0
     BOOST_REFRESH = 0.05
@@ -1540,7 +1540,7 @@ class Shalou:
         res["cold_dir"] = cold_root
         return res
 
-    # ── v1.3.1 S3-01 / I-05：全局 event_seq（单行计数器，事务内原子递增，不随轮次重置）──
+    # ── v1.3.5 contract：全局 event_seq（单行计数器，事务内原子递增，不随轮次重置）──
     def next_event_seq(self, key: str = "event_seq", amount: int = 1) -> int:
         """原子分配全局事件序号。BEGIN IMMEDIATE 内完成 建表-取号-提交，保证跨进程单调无跳号。"""
         if not self._db:
@@ -1833,7 +1833,7 @@ def load_with_retry(storage_path: str = "", attempts: int = 3,
     raise ShalouLoadError("Shalou load retry exhausted")
 
 
-# ── v1.3.1 S3-01 / I-05：不持有 Shalou 实例时（钩子/引擎旁路）的原子取号 ──
+# ── v1.3.5 contract：不持有 Shalou 实例时（钩子/引擎旁路）的原子取号 ──
 META_COUNTER_DDL = "CREATE TABLE IF NOT EXISTS meta_counter (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0)"
 
 
