@@ -1,14 +1,9 @@
-# Changelog · Shalou · 流动的记忆
+﻿# Changelog
 
-## 3.10.45+codex · 整理/沉淀/压缩 + 无时间化 (2026-10-11 · ACC-OPS-104)
+## 3.10.47 - 2027-01-01
 
-- feat(core): 新增「整理/沉淀/压缩」三能力（零模型·确定性）——`dedupe_units`（精确 sha256 指纹 + 近重复「前 N 字符 + 长度带」两档；keeper 吸收 access_count/strength；被并件 status='archived' + metadata.merged_into；幂等）；`consolidate`（source+主题键分桶，桶内 >=5 条低强度件升格为 1 条 pattern，带 metadata.derived_from）；`compact_space`（codex 超期转冷存 / case_prototype+anomaly_vault 超期淘汰 / verification 超期或超量压月度摘要 / abstract 支撑度<0.3 置 abandoned / goal 完成置 completed）。
-- feat(判据): 支撑度 support = min(1, access_count * (1 + 引用者数) / 5)；引用者数 = 指向它的关系数 + metadata.derived_from 引用数。
-- change(无时间化): 三能力判定不读时钟——只用 轮次/条数/支撑度；ROUND_SECONDS=50 仅用于「天->轮」默认阈值换算。检索 / 关系扩展 / 衰减休眠 / 加载全部跳过 dormant|archived。
-- fix: retrieve 与 decay_and_dormancy 跳过 archived（此前只跳 dormant）。
-- 实测（运行版 memory.db 57,559 条）: 去重归并 18,205 条冗余 -> archived；沉淀 369 桶 -> pattern +369（共 441）；压缩 abstract abandoned 1 条；幂等复跑 dedupe 仅余 25 条新增冗余、consolidate promoted=0/updated=0。
-- 测试: tests/shalou/test_core.py::test_consolidate_compact_v3104 12/12 通过。
-- 未决（见改造方案）: decay_and_dormancy / flip.py 的新鲜度与衰减仍读时钟；写入侧未打 metadata['round'] => 轮次保留期策略暂无作用对象（fail-safe：不判、不误删）。
+- 同步默认分支与 rc5 发布树的十章架构、v1.3.4 基线、插件版本和 Shalou 文档口径。
+ · Shalou · 流动的记忆
 
 ## 3.9.12+ L1 沙漏流动模型 (2026-09-06, 人工受权实施)
 
