@@ -1,4 +1,4 @@
-"""Canonical Shalou v1.3.5 space and read-scope contract.
+"""Canonical Shalou v1.4.0 space and read-scope contract.
 
 The truth source defines eleven core spaces split into two cognitive
 chambers and one non-cognitive third chamber.  ``state`` and ``raw_file``

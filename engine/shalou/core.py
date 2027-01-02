@@ -14,7 +14,7 @@ _LOG.addHandler(logging.NullHandler())
 
 # SQLite 用户版本是“结构是否已迁移”的轻量标记；每次普通实例化只读此标记，
 # 不再执行 DDL / 全表 UPDATE / 完整 integrity_check。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _REQUIRED_UNIT_COLUMNS = {
     "uid", "space", "text", "source", "path", "metadata", "timestamp",
     "embedding", "strength", "status", "last_accessed", "access_count",
@@ -216,6 +216,7 @@ def _apply_schema_migrations(con: sqlite3.Connection) -> None:
         "relation_type TEXT NOT NULL, weight REAL DEFAULT 1.0, "
         "PRIMARY KEY (source_uid, target_uid, relation_type))")
     con.execute("CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_uid)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_uid)")
     con.execute(
         "CREATE TABLE IF NOT EXISTS meta_counter ("
         "key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0)")
@@ -328,6 +329,8 @@ class Shalou:
         self._db: Optional[sqlite3.Connection] = None
         self._pending_access: Dict[str, Dict[str, Any]] = {}
         self._access_flush_attempts = 4
+        self._resident_spaces = set()
+        self._resident_all_status_spaces = set()
         # [ACC-OPS-081 2026-09-26] 载入口径收窄（**默认不变**：spaces=None + skip_dormant=False ⇒ 与旧行为等价）。
         #   起因：迭进钩子每轮构造 2 个 Shalou 全量实例（codex_adapter + rule_engine），实测单实例常驻 ~202MB、
         #   单次 pre_check 峰值 ~383MB / 6.2s；库内 4 万单元中 2.3 万为 dormant（55%）。
@@ -512,7 +515,7 @@ class Shalou:
             if space in self.LEGACY_SPACES:
                 raise ValueError(
                     "legacy_space_write_forbidden: %s is migration-only and "
-                    "not a canonical v1.3.5 write target" % space
+                    "not a canonical v1.4.0 write target" % space
                 )
             if space == self.SPACE_PATTERN:
                 pattern_meta = metadata if isinstance(metadata, dict) else {}
@@ -686,14 +689,20 @@ class Shalou:
 
     def add_relation(self, source_uid: str, target_uid: str, rel_type: str, weight: float = 1.0):
         with self._lock:
+            if not source_uid or not target_uid or not rel_type:
+                return False
+            if self.get_unit(source_uid) is None or self.get_unit(target_uid) is None:
+                return False
             rel = SemanticRelation(source_uid, target_uid, rel_type, weight)
-            self._relations.append(rel)
-            self._relation_index.setdefault(source_uid, []).append(len(self._relations) - 1)
-            self._relation_index.setdefault(target_uid, []).append(len(self._relations) - 1)
+            if self._load_spaces is None or not self._db:
+                self._relations.append(rel)
+                self._relation_index.setdefault(source_uid, []).append(len(self._relations) - 1)
+                self._relation_index.setdefault(target_uid, []).append(len(self._relations) - 1)
             if self._db:
                 _rel_sql = "INSERT OR REPLACE INTO relations VALUES (?,?,?,?)"
                 self._db.execute(_rel_sql,
                                  (source_uid, target_uid, rel_type, weight))
+            return True
 
     def _classify_space(self, source: str) -> str:
         return {"rule": self.SPACE_RULE, "pattern": self.SPACE_PATTERN, "trade": self.SPACE_TRADE,
@@ -716,6 +725,90 @@ class Shalou:
             return
         embs = [u.embedding for u in sp.memory_units if u.embedding is not None]
         sp.index = np.stack(embs) if embs else None
+
+    def _unit_from_row(self, row) -> MemoryUnit:
+        (uid, space, text, source, path, mj, ts, emb,
+         strength, status, last_accessed, access_count) = row
+        if space not in self._spaces:
+            raise ValueError("unknown memory space: %r (uid=%s)" % (space, uid))
+        if not uid or text is None or source is None:
+            raise ValueError("required memory field empty (uid=%r)" % (uid,))
+        meta = json.loads(mj) if mj else {}
+        if not isinstance(meta, dict):
+            raise ValueError("metadata must be object (uid=%s)" % uid)
+        vec = None
+        if emb:
+            if len(emb) % 4:
+                raise ValueError("embedding byte length invalid (uid=%s)" % uid)
+            vec = np.frombuffer(emb, dtype=np.float32)
+        return MemoryUnit(
+            uid=uid, text=text, source=source, space=space, path=path,
+            metadata=meta, timestamp=float(ts or 0.0), embedding=vec,
+            strength=float(strength) if strength is not None else 1.0,
+            status=status or "active",
+            last_accessed=float(last_accessed) if last_accessed else float(ts or 0.0),
+            access_count=int(access_count or 0),
+        )
+
+    def _db_unit_by_uid(self, uid: str) -> Optional[MemoryUnit]:
+        if not self._db or not uid:
+            return None
+        try:
+            row = self._db.execute(
+                "SELECT uid, space, text, source, path, metadata, timestamp, embedding, "
+                "strength, status, last_accessed, access_count "
+                "FROM memory_units WHERE uid=?", (uid,)).fetchone()
+        except Exception:
+            return None
+        return self._unit_from_row(row) if row else None
+
+    def ensure_spaces(self, spaces: List[str], skip_dormant: bool = True) -> List[str]:
+        """Load explicitly requested spaces into the resident search work set.
+
+        The database remains authoritative. This method is additive and atomic
+        per call; it never triggers an implicit all-space load.
+        """
+        requested = []
+        for name in spaces or []:
+            name = str(name or "")
+            if name and name not in requested:
+                requested.append(name)
+        if not self._db or not requested:
+            return []
+        invalid = [name for name in requested if name not in self._spaces]
+        if invalid:
+            raise ValueError("unknown memory space: %s" % ",".join(invalid))
+        with self._lock:
+            missing = [
+                name for name in requested
+                if name not in self._resident_spaces
+                or (not skip_dormant and name not in self._resident_all_status_spaces)
+            ]
+            if not missing:
+                return []
+            placeholders = ",".join("?" * len(missing))
+            sql = (
+                "SELECT uid, space, text, source, path, metadata, timestamp, embedding, "
+                "strength, status, last_accessed, access_count FROM memory_units "
+                "WHERE space IN (%s)" % placeholders
+            )
+            if skip_dormant:
+                sql += " AND status NOT IN ('dormant','archived')"
+            rows = self._db.execute(sql, missing).fetchall()
+            temp = {name: MemorySpace(name=name) for name in missing}
+            for row in rows:
+                unit = self._unit_from_row(row)
+                sp = temp[unit.space]
+                sp.uid_to_idx[unit.uid] = len(sp.memory_units)
+                sp.memory_units.append(unit)
+            for sp in temp.values():
+                self._build_space_index(sp)
+            for name, sp in temp.items():
+                self._spaces[name] = sp
+                self._resident_spaces.add(name)
+                if not skip_dormant:
+                    self._resident_all_status_spaces.add(name)
+            return missing
 
     def _persist_unit(self, unit: MemoryUnit, space: str):
         # 性能优化 v3.6.6: 去掉逐条 commit（每条 ~30ms），由 save()/close() 统一 commit
@@ -847,54 +940,188 @@ class Shalou:
     def _relation_extend(self, candidates, top_k):
         ext = []
         seen = {u.uid for u, _ in candidates}
-        for u, s in candidates:
-            for ri in self._relation_index.get(u.uid, []):
-                rel = self._relations[ri]
-                oid = rel.target_uid if rel.source_uid == u.uid else rel.source_uid
-                if oid in seen: continue
-                for sn, sp in self._spaces.items():
-                    oidx = sp.uid_to_idx.get(oid)
-                    if oidx is not None:
-                        ou = sp.memory_units[oidx]
-                        if ou.status in ("dormant", "archived"): break
-                        ext.append((ou, s * rel.weight * 0.7 * ou.strength))
-                        seen.add(oid); break
+        if not candidates:
+            return ext
+        if self._db:
+            uids = sorted(seen)
+            placeholders = ",".join("?" * len(uids))
+            rows = self._db.execute(
+                "SELECT source_uid, target_uid, weight FROM relations "
+                "WHERE source_uid IN (%s) OR target_uid IN (%s)" %
+                (placeholders, placeholders), uids + uids
+            ).fetchall()
+            by_uid = {u.uid: s for u, s in candidates}
+            for source_uid, target_uid, weight in rows:
+                owner = source_uid if source_uid in by_uid else target_uid
+                other = target_uid if owner == source_uid else source_uid
+                if other in seen:
+                    continue
+                score = by_uid.get(owner)
+                if score is None:
+                    score = by_uid.get(target_uid)
+                if score is None:
+                    continue
+                ou = self.get_unit(other)
+                if ou is None or ou.status in ("dormant", "archived"):
+                    continue
+                ext.append((ou, score * float(weight or 1.0) * 0.7 * ou.strength))
+                seen.add(other)
+        else:
+            for u, s in candidates:
+                for ri in self._relation_index.get(u.uid, []):
+                    rel = self._relations[ri]
+                    oid = rel.target_uid if rel.source_uid == u.uid else rel.source_uid
+                    if oid in seen:
+                        continue
+                    ou = self.get_unit(oid)
+                    if ou is None or ou.status in ("dormant", "archived"):
+                        continue
+                    ext.append((ou, s * rel.weight * 0.7 * ou.strength))
+                    seen.add(oid)
         return ext
 
     def get_space(self, name): return self._spaces.get(name)
+
     def get_unit(self, uid):
+        uid = str(uid or "")
+        if not uid:
+            return None
         for sp in self._spaces.values():
             idx = sp.uid_to_idx.get(uid)
             if idx is not None: return sp.memory_units[idx]
-        return None
-    def space_stats(self): return {n: sp.size for n, sp in self._spaces.items()}
+        return self._db_unit_by_uid(uid)
+
+    def space_stats(self):
+        if not self._db:
+            return {n: sp.size for n, sp in self._spaces.items()}
+        counts = {n: 0 for n in self._spaces}
+        for space, count in self._db.execute(
+                "SELECT space, COUNT(*) FROM memory_units GROUP BY space"):
+            if space in counts:
+                counts[space] = int(count or 0)
+        return counts
+
+    def list_units(self, space: str, statuses: Optional[List[str]] = None) -> List[MemoryUnit]:
+        """Return authoritative units for one space, independent of residency."""
+        if not self._db:
+            sp = self._spaces.get(str(space))
+            if sp is None:
+                return []
+            units = list(sp.memory_units)
+            if statuses is not None:
+                allowed = set(statuses)
+                units = [u for u in units if u.status in allowed]
+            return sorted(units, key=lambda item: item.uid)
+        sql = (
+            "SELECT uid, space, text, source, path, metadata, timestamp, embedding, "
+            "strength, status, last_accessed, access_count FROM memory_units WHERE space=?"
+        )
+        args: List[Any] = [str(space)]
+        if statuses is not None:
+            if not statuses:
+                return []
+            sql += " AND status IN (%s)" % ",".join("?" * len(statuses))
+            args.extend([str(s) for s in statuses])
+        sql += " ORDER BY uid"
+        return [self._unit_from_row(row) for row in self._db.execute(sql, args).fetchall()]
 
     def remove_unit(self, uid):
+        uid = str(uid or "")
+        if not uid:
+            return False
         with self._lock:
+            found = False
             for sn, sp in self._spaces.items():
                 if uid in sp.uid_to_idx:
+                    found = True
                     idx = sp.uid_to_idx.pop(uid)
                     sp.memory_units.pop(idx)
                     sp.uid_to_idx = {u.uid: i for i, u in enumerate(sp.memory_units)}
                     self._rebuild_index(sn)
-                    if self._db:
-                        self._db.execute("DELETE FROM memory_units WHERE uid=?", (uid,))
-        self._db.commit()
-        return True
+            if self._db:
+                row = self._db.execute(
+                    "SELECT 1 FROM memory_units WHERE uid=?", (uid,)).fetchone()
+                found = found or bool(row)
+                if not found:
+                    return False
+                try:
+                    self._db.execute(
+                        "DELETE FROM relations WHERE source_uid=? OR target_uid=?",
+                        (uid, uid))
+                    self._db.execute("DELETE FROM memory_units WHERE uid=?", (uid,))
+                    self._db.commit()
+                except Exception:
+                    self._db.rollback()
+                    raise
+            return bool(found)
 
     def set_unit_metadata(self, uid, metadata):
         """安全更新单元 metadata 并持久化（case_prototype 连续成功计数等）；不存在返回 False。"""
         u = self.get_unit(uid)
         if u is None:
             return False
-        u.metadata = dict(metadata or {})
+        new_metadata = dict(metadata or {})
         with self._lock:
             if self._db:
-                self._db.execute(
+                cur = self._db.execute(
                     "UPDATE memory_units SET metadata=? WHERE uid=?",
-                    (json.dumps(u.metadata, ensure_ascii=False), uid))
+                    (json.dumps(new_metadata, ensure_ascii=False), uid))
                 self._db.commit()
+                if not cur.rowcount:
+                    return False
+            for sp in self._spaces.values():
+                idx = sp.uid_to_idx.get(uid)
+                if idx is not None:
+                    sp.memory_units[idx].metadata = new_metadata
+                    break
         return True
+
+    def relation_integrity(self) -> Dict[str, Any]:
+        """Return dangling relation endpoint counts from the authoritative DB."""
+        if not self._db:
+            return {"ok": True, "orphan_source": 0, "orphan_target": 0,
+                    "samples": [], "mode": "memory"}
+        samples = [tuple(row) for row in self._db.execute(
+            "SELECT r.source_uid, r.target_uid, r.relation_type, "
+            "(su.uid IS NOT NULL), (tu.uid IS NOT NULL) "
+            "FROM relations r "
+            "LEFT JOIN memory_units su ON su.uid=r.source_uid "
+            "LEFT JOIN memory_units tu ON tu.uid=r.target_uid "
+            "WHERE su.uid IS NULL OR tu.uid IS NULL "
+            "ORDER BY r.relation_type, r.source_uid, r.target_uid LIMIT 100"
+        ).fetchall()]
+        source_missing = self._db.execute(
+            "SELECT COUNT(*) FROM relations r LEFT JOIN memory_units u "
+            "ON u.uid=r.source_uid WHERE u.uid IS NULL").fetchone()[0]
+        target_missing = self._db.execute(
+            "SELECT COUNT(*) FROM relations r LEFT JOIN memory_units u "
+            "ON u.uid=r.target_uid WHERE u.uid IS NULL").fetchone()[0]
+        return {
+            "ok": not source_missing and not target_missing,
+            "orphan_source": int(source_missing or 0),
+            "orphan_target": int(target_missing or 0),
+            "samples": samples,
+            "mode": "database",
+        }
+
+    def repair_orphan_relations(self, dry_run: bool = True) -> Dict[str, Any]:
+        """Remove only relation rows whose source or target UID is missing."""
+        before = self.relation_integrity()
+        if dry_run or before.get("ok") or not self._db:
+            return {"dry_run": bool(dry_run), "before": before, "deleted": 0}
+        with self._lock:
+            try:
+                cur = self._db.execute(
+                    "DELETE FROM relations WHERE "
+                    "source_uid NOT IN (SELECT uid FROM memory_units) OR "
+                    "target_uid NOT IN (SELECT uid FROM memory_units)")
+                self._db.commit()
+                deleted = int(cur.rowcount or 0)
+            except Exception:
+                self._db.rollback()
+                raise
+        after = self.relation_integrity()
+        return {"dry_run": False, "before": before, "deleted": deleted, "after": after}
 
     # ── 情绪调制（v3.8 / PERF-D）──────────────────────────────
     def set_mood(self, val: float, source: str = "") -> float:
@@ -970,42 +1197,40 @@ class Shalou:
         if round_no is None:
             return {"decayed": 0, "dormant": 0, "skipped": 0,
                     "unstamped": 0, "mode": _mode}
-        stats = {"decayed": 0, "dormant": 0, "skipped": 0, "unstamped": 0, "mode": _mode}
         with self._lock:
-            updates = []
+            # Callers historically mutate a resident unit and immediately call
+            # decay without save(). Persist those deliberate resident values
+            # into this same transaction before scanning all target spaces.
+            resident_seed = []
             for sn, sp in self._spaces.items():
                 if sn not in self.DECAY_SPACES:
                     continue
-                for u in sp.memory_units:
-                    if u.status in ("dormant", "archived"):
-                        stats["skipped"] += 1
-                        continue
-                    _m = u.metadata if isinstance(u.metadata, dict) else {}
-                    _rr = _m.get("last_access_round")
-                    if _rr is None:
-                        _rr = _m.get("round")
-                    if _rr is None:
-                        stats["unstamped"] += 1
-                        continue
-                    try:
-                        _d = int(round_no) - int(_rr)
-                    except Exception:
-                        stats["unstamped"] += 1
-                        continue
-                    if _d <= 0:
-                        continue
-                    new_s = u.strength * math.exp(-self.DECAY_RATE_ROUND * _d)
-                    u.strength = new_s
-                    if new_s < dormancy_threshold:
-                        u.status = "dormant"
-                        stats["dormant"] += 1
-                    else:
-                        stats["decayed"] += 1
-                    updates.append((u.strength, u.status, u.uid))
-            if updates:
+                for unit in sp.memory_units:
+                    resident_seed.append((
+                        float(unit.strength),
+                        unit.status,
+                        json.dumps(unit.metadata or {}, ensure_ascii=False),
+                        unit.uid,
+                    ))
+            if resident_seed:
                 self._db.executemany(
-                    "UPDATE memory_units SET strength=?, status=? WHERE uid=?", updates)
+                    "UPDATE memory_units SET strength=?, status=?, metadata=? WHERE uid=?",
+                    resident_seed)
+            stats, updates = decay_database(
+                self._db, round_no, dormancy_threshold=dormancy_threshold,
+                return_updates=True)
+            if updates or resident_seed:
                 self._db.commit()
+            for strength, status, uid in updates:
+                resident = None
+                for sp in self._spaces.values():
+                    idx = sp.uid_to_idx.get(uid)
+                    if idx is not None:
+                        resident = sp.memory_units[idx]
+                        break
+                if resident is not None:
+                    resident.strength = float(strength)
+                    resident.status = status
         return stats
 
     # ── 整理 / 沉淀 / 压缩（ACC-OPS-104 · 零模型·确定性）────────────────────────
@@ -1686,29 +1911,8 @@ class Shalou:
             self._flush_pending_access_locked()
 
     def _db_prev_unit(self, uid: str) -> Optional[MemoryUnit]:
-        """[ACC-OPS-081] 取「库中存在但未驻内存」单元的「人/时间累积」字段（载入被 spaces=/skip_dormant= 收窄）。
-        只读元数据，不载 text/embedding、不建索引 —— 供 add_unit 沿用既有保护语义。"""
-        if not self._db or not uid:
-            return None
-        try:
-            row = self._db.execute(
-                "SELECT metadata, timestamp, strength, status, last_accessed, access_count "
-                "FROM memory_units WHERE uid=?", (uid,)).fetchone()
-        except Exception:
-            return None
-        if not row:
-            return None
-        mj, ts, strength, status, la, ac = row
-        try:
-            meta = json.loads(mj) if mj else {}
-        except Exception:
-            meta = {}
-        return MemoryUnit(uid=uid, text="", source="", space="", metadata=meta,
-                          timestamp=float(ts or 0.0), embedding=None,
-                          strength=float(strength) if strength is not None else 1.0,
-                          status=status or "active",
-                          last_accessed=float(la) if la else float(ts or 0.0),
-                          access_count=int(ac) if ac else 0)
+        """Fetch an unloaded unit from the authoritative database."""
+        return self._db_unit_by_uid(uid)
 
     def _load(self):
         """原子加载：全部解析、索引和关系构建成功后一次发布。
@@ -1736,6 +1940,12 @@ class Shalou:
                 _sql += " WHERE " + " AND ".join(_where)
             rows = self._db.execute(_sql, _args).fetchall()
             temp_spaces = self._empty_spaces()
+            if self._load_spaces is None:
+                temp_resident = set(temp_spaces)
+            else:
+                temp_resident = {
+                    name for name in self._load_spaces if name in temp_spaces
+                }
             embedding_dim = None
             if hasattr(self._vectorizer, "embedding_dim"):
                 try:
@@ -1774,9 +1984,14 @@ class Shalou:
 
             temp_relations = []
             temp_relation_index: Dict[str, List[int]] = {}
-            relation_rows = self._db.execute(
-                "SELECT source_uid, target_uid, relation_type, weight FROM relations"
-            ).fetchall()
+            # Narrow instances use targeted DB endpoint queries. Only an explicit
+            # full instance keeps the complete relation graph resident.
+            relation_rows = (
+                self._db.execute(
+                    "SELECT source_uid, target_uid, relation_type, weight FROM relations"
+                ).fetchall()
+                if self._load_spaces is None else []
+            )
             for source_uid, target_uid, relation_type, weight in relation_rows:
                 if not source_uid or not target_uid or not relation_type:
                     raise ValueError("invalid relation row")
@@ -1791,6 +2006,10 @@ class Shalou:
                 self._spaces = temp_spaces
                 self._relations = temp_relations
                 self._relation_index = temp_relation_index
+                self._resident_spaces = temp_resident
+                self._resident_all_status_spaces = (
+                    set(temp_resident) if not self._load_skip_dormant else set()
+                )
         except ShalouLoadError:
             raise
         except Exception as e:
@@ -1808,6 +2027,69 @@ class Shalou:
             self._db = None
     def __enter__(self): return self
     def __exit__(self, *args): self.close()
+
+
+def decay_database(con: sqlite3.Connection, round_no: int,
+                   dormancy_threshold: float = 0.1,
+                   return_updates: bool = False):
+    """Apply round-based decay to every authoritative target-space row.
+
+    This function participates in the caller's transaction and does not open
+    another connection, so maintenance can combine retention and decay writes
+    under the same SQLite writer.
+    """
+    stats = {"decayed": 0, "dormant": 0, "skipped": 0,
+             "unstamped": 0, "mode": "round"}
+    try:
+        round_value = int(round_no)
+    except Exception:
+        stats["mode"] = "round_unavailable"
+        return (stats, []) if return_updates else stats
+    decay_spaces = (
+        Shalou.SPACE_RAW_CHAT, Shalou.SPACE_CODEX,
+        Shalou.SPACE_PATTERN, Shalou.SPACE_ABSTRACT,
+    )
+    placeholders = ",".join("?" * len(decay_spaces))
+    rows = con.execute(
+        "SELECT uid, strength, status, metadata FROM memory_units "
+        "WHERE space IN (%s)" % placeholders, decay_spaces).fetchall()
+    updates = []
+    for uid, strength, status, mj in rows:
+        if status in ("dormant", "archived"):
+            stats["skipped"] += 1
+            continue
+        try:
+            meta = json.loads(mj) if mj else {}
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        resource_round = meta.get("last_access_round")
+        if resource_round is None:
+            resource_round = meta.get("round")
+        if resource_round is None:
+            stats["unstamped"] += 1
+            continue
+        try:
+            delta = round_value - int(resource_round)
+        except Exception:
+            stats["unstamped"] += 1
+            continue
+        if delta <= 0:
+            continue
+        new_strength = float(strength if strength is not None else 1.0) * math.exp(
+            -Shalou.DECAY_RATE_ROUND * delta)
+        new_status = "dormant" if new_strength < dormancy_threshold else (status or "active")
+        if new_status == "dormant" and status != "dormant":
+            stats["dormant"] += 1
+        else:
+            stats["decayed"] += 1
+        updates.append((new_strength, new_status, uid))
+    if updates:
+        con.executemany(
+            "UPDATE memory_units SET strength=?, status=? WHERE uid=?",
+            updates)
+    return (stats, updates) if return_updates else stats
 
 
 def load_with_retry(storage_path: str = "", attempts: int = 3,
