@@ -314,13 +314,16 @@ def test_load_narrowing():
 
     # 2) whitelist: only rule
     c1 = Shalou(storage_path=DB, persist=True, spaces=["rule"])
-    assert c1.space_stats()["rule"] == 1 and c1.space_stats()["codex"] == 0
-    assert c1.get_unit("n1") is not None and c1.get_unit("n2") is None
+    assert c1.space_stats()["rule"] == 1 and c1.space_stats()["codex"] == 3
+    assert sum(sp.size for sp in c1._spaces.values()) == 1
+    assert c1.get_unit("n1") is not None and c1.get_unit("n2") is not None
+    assert "n2" not in c1.get_space("codex").uid_to_idx
     c1.close()
 
     # 3) empty whitelist: load nothing, still writable (write-only / close-only scenario)
     c2 = Shalou(storage_path=DB, persist=True, spaces=[])
-    assert sum(c2.space_stats().values()) == 0
+    assert sum(c2.space_stats().values()) == 4
+    assert sum(sp.size for sp in c2._spaces.values()) == 0
     c2.add_unit(text="rule epsilon", source="rule", uid="n5", space="rule")
     c2.save(); c2.close()
     c3 = Shalou(storage_path=DB, persist=True)
@@ -329,13 +332,17 @@ def test_load_narrowing():
 
     # 4) skip dormant: dormant not loaded, active unaffected
     c4 = Shalou(storage_path=DB, persist=True, skip_dormant=True)
-    assert c4.space_stats()["codex"] == 2 and c4.get_unit("n4") is None
+    assert c4.space_stats()["codex"] == 3
+    assert c4.get_space("codex").size == 2
+    assert c4.get_unit("n4") is not None
+    assert "n4" not in c4.get_space("codex").uid_to_idx
     assert c4.get_unit("n3") is not None
     c4.close()
 
     # 5) narrowed load: rewriting a uid that exists in DB but is not resident
     c5 = Shalou(storage_path=DB, persist=True, spaces=["rule"])
-    assert c5.get_unit("n3") is None
+    assert c5.get_unit("n3") is not None
+    assert "n3" not in c5.get_space("codex").uid_to_idx
     c5.add_unit(text="chat gamma v2", source="chat", uid="n3", space="codex")
     _w3 = c5.get_unit("n3")
     assert _w3.access_count == 7 and abs(_w3.strength - 0.42) < 1e-9, (_w3.access_count, _w3.strength)
@@ -347,6 +354,46 @@ def test_load_narrowing():
     assert c6.get_unit("n4").status == "dormant"
     c6.close(); clean()
     print("  [PASS] load narrowing (ACC-OPS-081)")
+
+
+def test_database_authoritative_unloaded_v140():
+    clean()
+    core = Shalou(storage_path=DB, persist=True, spaces=[])
+    core.add_unit("rule", source="rule", uid="r1", space="rule")
+    core.add_unit("chat", source="chat", uid="c1", space="codex")
+    assert core.add_relation("r1", "c1", "related", 1.0) is True
+    assert core.add_relation("r1", "missing", "related", 1.0) is False
+    core.save()
+    core.close()
+
+    narrow = Shalou(storage_path=DB, persist=True, spaces=[],
+                    skip_dormant=True)
+    assert sum(sp.size for sp in narrow._spaces.values()) == 0
+    assert narrow.space_stats()["rule"] == 1
+    assert narrow.space_stats()["codex"] == 1
+    assert narrow.get_unit("c1").space == "codex"
+    assert narrow.ensure_spaces(["rule"], skip_dormant=True) == ["rule"]
+    related = narrow._relation_extend([(narrow.get_unit("r1"), 1.0)], 3)
+    assert [unit.uid for unit, _ in related] == ["c1"]
+    assert narrow.remove_unit("c1") is True
+    assert narrow.remove_unit("c1") is False
+    assert narrow.relation_integrity()["ok"] is True
+    indexes = {row[1] for row in narrow._db.execute(
+        "PRAGMA index_list(relations)").fetchall()}
+    assert "idx_relations_source" in indexes and "idx_relations_target" in indexes
+    narrow.close()
+
+    repair = Shalou(storage_path=DB, persist=True, spaces=[])
+    repair._db.execute(
+        "INSERT INTO relations(source_uid,target_uid,relation_type,weight) "
+        "VALUES('ghost','also_missing','broken',1.0)")
+    repair._db.commit()
+    assert repair.repair_orphan_relations(dry_run=True)["deleted"] == 0
+    applied = repair.repair_orphan_relations(dry_run=False)
+    assert applied["deleted"] == 1 and applied["after"]["ok"] is True
+    repair.close()
+    clean()
+    print("  [PASS] database-authoritative unloaded operations and relations")
 
 
 def test_consolidate_compact_v3104():
@@ -848,6 +895,6 @@ def test_explicit_status_sync_preserves_lifecycle():
 
 if __name__ == "__main__":
     print("=== Shalou Test Suite ===\n")
-    for fn in [test_vectorizer, test_models, test_core, test_persistence, test_adapter, test_integration, test_state_dynamics_v37, test_decay_dormancy_v372, test_mood_modulation, test_associate, test_load_narrowing, test_consolidate_compact_v3104, test_round_stamp_v3108, test_decay_round_v3109, test_atomic_load_failure_is_typed_and_silent, test_transient_lock_retry_is_bounded, test_schema_migration_backup_and_rollback, test_multiprocess_reads_never_publish_partial_instances, test_current_schema_takes_readonly_fast_path, test_codex_cold_store_and_machine_flow_dedupe_scope, test_retrieve_defers_access_tracking_write_lock, test_concurrent_retrievals_flush_exact_deltas, test_explicit_status_sync_preserves_lifecycle]:
+    for fn in [test_vectorizer, test_models, test_core, test_persistence, test_adapter, test_integration, test_state_dynamics_v37, test_decay_dormancy_v372, test_mood_modulation, test_associate, test_load_narrowing, test_database_authoritative_unloaded_v140, test_consolidate_compact_v3104, test_round_stamp_v3108, test_decay_round_v3109, test_atomic_load_failure_is_typed_and_silent, test_transient_lock_retry_is_bounded, test_schema_migration_backup_and_rollback, test_multiprocess_reads_never_publish_partial_instances, test_current_schema_takes_readonly_fast_path, test_codex_cold_store_and_machine_flow_dedupe_scope, test_retrieve_defers_access_tracking_write_lock, test_concurrent_retrievals_flush_exact_deltas, test_explicit_status_sync_preserves_lifecycle]:
         fn()
     print("\n=== ALL TESTS PASSED ===")

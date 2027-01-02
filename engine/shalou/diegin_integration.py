@@ -18,7 +18,7 @@
 不再有 MemPalace。Shalou 是唯一记忆后端。
 """
 from __future__ import annotations
-import hashlib, json, os, sqlite3
+import hashlib, json, os, sqlite3, threading
 import re as _re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -26,6 +26,7 @@ from .codex_adapter import CodexMemoryAdapter
 from .space_contract import resolve_read_spaces
 
 _MEMORY_ADAPTER: Optional[CodexMemoryAdapter] = None
+_ADAPTER_LOCK = threading.Lock()
 
 # P1 写入脱敏（防敏感内容永久沉淀进记忆库）：token/凭证命中即替换为占位符
 # 与 checkpush SENSITIVE_PATTERNS 同源；路径类不脱敏（语义检索需要路径上下文）
@@ -318,11 +319,10 @@ def memory_get_unit_document(uid: str) -> Optional[Dict[str, Any]]:
 def memory_list_documents(space: str) -> List[Dict[str, Any]]:
     """Return decoded documents from one registered Shalou space."""
     core = _get_adapter()._ensure_core()
-    memory_space = core.get_space(str(space))
-    if memory_space is None:
+    if core.get_space(str(space)) is None:
         return []
     output = []
-    for unit in sorted(memory_space.memory_units, key=lambda item: item.uid):
+    for unit in core.list_units(str(space)):
         try:
             document = json.loads(unit.text)
         except Exception:
@@ -402,13 +402,14 @@ def _get_adapter() -> CodexMemoryAdapter:
     """获取/初始化 Shalou 适配器（单例懒加载）"""
     global _MEMORY_ADAPTER
     if _MEMORY_ADAPTER is None:
-        _MEMORY_ADAPTER = CodexMemoryAdapter()
+        with _ADAPTER_LOCK:
+            if _MEMORY_ADAPTER is None:
+                _MEMORY_ADAPTER = CodexMemoryAdapter()
     return _MEMORY_ADAPTER
 
-# v3.6: 检索缓存（同进程内同 query 不重复计算）+ 超时熔断
-import threading as _thr
+# Compatibility holder for callers that explicitly reset historical cache
+# state. Normal reads do not persist results across mutations.
 _SEARCH_CACHE = {}
-_SEARCH_TIMEOUT = 2.5
 
 
 def _record_read_failure(exc: BaseException, operation: str) -> None:
@@ -446,36 +447,19 @@ def _search_with_timeout(
     max_results: int,
     spaces=None,
 ) -> List[Dict]:
-    """带超时熔断的 Shalou 检索；缓存键必须包含空间范围和结果数。"""
+    """Run a synchronous, scope-bounded retrieval.
+
+    The historical wall-clock thread deadline and cross-mutation result cache
+    were removed under the zero-time and cache-coherence contracts.
+    """
     if not query:
         return []
     target_spaces = resolve_read_spaces(spaces)
-    cache_key = (str(query), int(max_results), target_spaces)
-    if cache_key in _SEARCH_CACHE:
-        return _SEARCH_CACHE[cache_key]
-    result_box = []
-    error_box = []
-    def _do():
-        try:
-            result_box.append(
-                _get_adapter().search(
-                    query,
-                    top_k=max_results,
-                    spaces=list(target_spaces),
-                )
-            )
-        except Exception as exc:
-            error_box.append(exc)
-    t = _thr.Thread(target=_do, daemon=True)
-    t.start()
-    t.join(_SEARCH_TIMEOUT)
-    if t.is_alive():
-        raise TimeoutError("Shalou search deadline exceeded")
-    if error_box:
-        raise error_box[0]
-    r = result_box[0] if result_box else []
-    _SEARCH_CACHE[cache_key] = r
-    return r
+    return _get_adapter().search(
+        query,
+        top_k=max_results,
+        spaces=list(target_spaces),
+    )
 
 def memory_search(
     query: str,
@@ -578,8 +562,15 @@ def memory_decay(round_no=None) -> Dict:
     """
     try:
         return _get_adapter()._ensure_core().decay_and_dormancy(round_no=round_no)
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {
+            "decayed": 0,
+            "dormant": 0,
+            "skipped": 0,
+            "unstamped": 0,
+            "mode": "error",
+            "error": "%s: %s" % (type(exc).__name__, str(exc)[:200]),
+        }
 
 def get_memory_stats() -> Dict[str, int]:
     """获取各空间统计"""
@@ -621,14 +612,14 @@ def save_chat(text: str, source: str = "user", metadata: dict = None) -> bool:
     raw_chat 已被覆盖，双写纯冗余（每工具调用省 1 条写入）。"""
     try:
         text = sanitize_text(text)  # P1 写入脱敏：token/凭证不落库
-        adapter = _get_adapter()
-        core = adapter._ensure_core()
         _src = str(source or "").strip().lower()
         _is_self = _src in _SELF_ECHO_SOURCES
         if _is_self:
             # Operation/tool echoes belong to the rebuildable state layer,
             # never to the eleven-space semantic core.
             return True
+        adapter = _get_adapter()
+        core = adapter._ensure_core()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         uid = f"chat_{ts}_{hash(text) % 10000:04d}"
         _meta = {"source": source, "saved_at": datetime.now().isoformat(), **(metadata or {})}

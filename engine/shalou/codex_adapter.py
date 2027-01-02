@@ -1,6 +1,6 @@
 """shalou.codex_adapter - Codex integration adapter"""
 from __future__ import annotations
-import json, os
+import json, os, threading
 import re as _re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -90,15 +90,35 @@ class CodexMemoryAdapter:
     def __init__(self, storage_path: str = ""):
         self._storage_path = storage_path or _default_storage_path()
         self._core: Optional[Shalou] = None
+        self._core_lock = threading.Lock()
+        self._mood = 0.0
+        self._mood_source = ""
 
     def _ensure_core(self) -> Shalou:
         if self._core is None:
-            self._core = Shalou(storage_path=self._storage_path, persist=True)
+            with self._core_lock:
+                if self._core is None:
+                    self._core = Shalou(
+                        storage_path=self._storage_path,
+                        persist=True,
+                        spaces=[],
+                        skip_dormant=True,
+                    )
         return self._core
 
     def search(self, query: str, top_k: int = 5, spaces: List[str] = None) -> List[Dict]:
         """语义检索（[L4-防再生] 过滤 archived 规则/模式单元，消除上下文噪音）"""
         core = self._ensure_core()
+        requested = (
+            list(spaces)
+            if spaces is not None
+            else [
+                name for name in core.CANONICAL_SPACES
+                if name not in core.NOISE_SPACES
+            ]
+        )
+        core.ensure_spaces(requested, skip_dormant=True)
+        core.set_mood(self._mood, self._mood_source)
         # 多取候选以便过滤 archived 后仍有足够结果
         _cand = core.retrieve(query, top_k=top_k * 4, spaces=spaces) if top_k else []
         _rule_spaces = (core.SPACE_RULE, core.SPACE_PATTERN)
@@ -158,15 +178,26 @@ class CodexMemoryAdapter:
         return "\n".join(lines)
 
     def set_mood(self, val: float, source: str = "") -> float:
-        return self._ensure_core().set_mood(val, source)
+        try:
+            self._mood = max(-1.0, min(1.0, float(val)))
+        except Exception:
+            self._mood = 0.0
+        self._mood_source = source or self._mood_source
+        return self._mood
 
     def get_mood(self) -> Dict[str, float]:
-        return self._ensure_core().get_mood()
+        return {"mood": self._mood, "source": self._mood_source}
 
     def associate(self, query: str, top_k: int = 3) -> List[Dict]:
         """跨空间联想候选（供预策/恒常门参考）。"""
         try:
-            return self._ensure_core().associate(query, top_k=top_k)
+            core = self._ensure_core()
+            core.ensure_spaces(
+                [core.SPACE_TRADE, core.SPACE_PATTERN, core.SPACE_ABSTRACT],
+                skip_dormant=True,
+            )
+            core.set_mood(self._mood, self._mood_source)
+            return core.associate(query, top_k=top_k)
         except Exception:
             return []
 
